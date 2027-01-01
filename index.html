@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8" />
+    <title>HK Medical Plan Benefit & Loss Ratio Simulator</title>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4/dist/chart.umd.min.js"></script>
+    <style>
+        body {
+            font-family: system-ui, sans-serif;
+            max-width: 900px;
+            margin: 2rem auto;
+            padding: 0 1rem;
+            color: #1f2937;
+        }
+
+        .grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 1.5rem;
+            margin-bottom: 1.5rem;
+        }
+
+        .card {
+            background: #f9fafb;
+            border: 1px solid #e5e7eb;
+            border-radius: 8px;
+            padding: 1.25rem;
+        }
+
+        .control {
+            margin-bottom: 1rem;
+        }
+
+        .control label {
+            display: flex;
+            justify-content: space-between;
+            font-weight: 600;
+            margin-bottom: 0.25rem;
+        }
+
+        input[type="range"] {
+            width: 100%;
+        }
+
+        .kpi {
+            font-size: 1.5rem;
+            font-weight: 700;
+            color: #111827;
+        }
+
+        .kpi-label {
+            font-size: 0.85rem;
+            color: #6b7280;
+        }
+
+        .chart-card {
+            margin-top: 1.5rem;
+        }
+    </style>
+</head>
+
+<body>
+    <h2>HK Medical Plan Benefit & Loss Ratio Simulator (N = 1,000)</h2>
+
+    <div class="grid">
+        <div class="card">
+            <div class="control">
+                <label>Annual Deductible: <span id="val-ded">HK$0</span></label>
+                <input type="range" id="deductible" min="0" max="50000" step="1000" value="0" />
+            </div>
+            <div class="control">
+                <label>Member Co-insurance: <span id="val-coins">20%</span></label>
+                <input type="range" id="coinsurance" min="0" max="50" step="5" value="20" />
+            </div>
+            <div class="control">
+                <label>Annual Benefit Limit: <span id="val-limit">HK$200,000</span></label>
+                <input type="range" id="limit" min="20000" max="500000" step="10000" value="200000" />
+            </div>
+            <div class="control">
+                <label>Premium Rate Multiplier: <span id="val-prem">1.00x</span></label>
+                <input type="range" id="premMult" min="0.7" max="1.5" step="0.05" value="1.0" />
+            </div>
+        </div>
+
+        <div class="card">
+            <div class="grid">
+                <div>
+                    <div class="kpi-label">Net Loss Ratio</div>
+                    <div class="kpi" id="kpi-lr">--</div>
+                </div>
+                <div>
+                    <div class="kpi-label">Total Earned Premium</div>
+                    <div class="kpi" id="kpi-prem">--</div>
+                </div>
+                <div>
+                    <div class="kpi-label">Insurer Paid Claims</div>
+                    <div class="kpi" id="kpi-ins">--</div>
+                </div>
+                <div>
+                    <div class="kpi-label">Member Out-of-Pocket</div>
+                    <div class="kpi" id="kpi-oop">--</div>
+                </div>
+            </div>
+            <canvas id="costChart" height="140"></canvas>
+        </div>
+    </div>
+
+    <div class="card chart-card">
+        <h3>Annual Insurer-Paid Claims per Member</h3>
+        <p>Number of members in each claim-cost band; the final band includes amounts above HK$100,000.</p>
+        <canvas id="distributionChart" height="120"
+            aria-label="Histogram of annual insurer-paid claims per member"></canvas>
+    </div>
+
+    <script>
+        let members = [];
+        let costChart;
+        let distributionChart;
+
+        async function init() {
+            const res = await fetch("hk_medical_claims_1000.json");
+            if (!res.ok) {
+                throw new Error(`Could not load claims data (${res.status} ${res.statusText})`);
+            }
+            members = await res.json();
+            ["deductible", "coinsurance", "limit", "premMult"].forEach(id => {
+                document.getElementById(id).addEventListener("input", simulate);
+            });
+            simulate();
+        }
+
+        function simulate() {
+            const ded = Number(document.getElementById("deductible").value);
+            const coins = Number(document.getElementById("coinsurance").value) / 100;
+            const limit = Number(document.getElementById("limit").value);
+            const premMult = Number(document.getElementById("premMult").value);
+
+            document.getElementById("val-ded").textContent = `HK$${ded.toLocaleString()}`;
+            document.getElementById("val-coins").textContent = `${Math.round(coins * 100)}%`;
+            document.getElementById("val-limit").textContent = `HK$${limit.toLocaleString()}`;
+            document.getElementById("val-prem").textContent = `${premMult.toFixed(2)}x`;
+
+            let totalPrem = 0, totalInsurerPaid = 0, totalMemberOOP = 0;
+            const memberInsurerPaid = [];
+
+            for (const m of members) {
+                totalPrem += m.annual_premium * premMult;
+                let remDed = ded;
+                let insPaid = 0;
+                let oop = 0;
+
+                for (const c of m.claims) {
+                    let bill = c.billed_amount;
+                    // 1. Apply Annual Deductible
+                    const dedApplied = Math.min(bill, remDed);
+                    remDed -= dedApplied;
+                    oop += dedApplied;
+                    bill -= dedApplied;
+
+                    // 2. Apply Co-insurance & Annual Benefit Limit
+                    const rawInsShare = bill * (1 - coins);
+                    const actualInsShare = Math.min(rawInsShare, Math.max(0, limit - insPaid));
+                    insPaid += actualInsShare;
+                    oop += (bill - actualInsShare);
+                }
+                totalInsurerPaid += insPaid;
+                totalMemberOOP += oop;
+                memberInsurerPaid.push(insPaid);
+            }
+
+            const lossRatio = (totalInsurerPaid / totalPrem) * 100;
+            document.getElementById("kpi-lr").textContent = `${lossRatio.toFixed(1)}%`;
+            document.getElementById("kpi-prem").textContent = `HK$${Math.round(totalPrem).toLocaleString()}`;
+            document.getElementById("kpi-ins").textContent = `HK$${Math.round(totalInsurerPaid).toLocaleString()}`;
+            document.getElementById("kpi-oop").textContent = `HK$${Math.round(totalMemberOOP).toLocaleString()}`;
+
+            updateCostChart(totalInsurerPaid, totalMemberOOP);
+            updateDistributionChart(memberInsurerPaid);
+        }
+
+        function updateCostChart(insurerPaid, memberOOP) {
+            const ctx = document.getElementById("costChart").getContext("2d");
+            if (costChart) costChart.destroy();
+            costChart = new Chart(ctx, {
+                type: "bar",
+                data: {
+                    labels: ["Portfolio Cost Split"],
+                    datasets: [
+                        { label: "Insurer Paid (HK$)", data: [insurerPaid], backgroundColor: "#2563eb" },
+                        { label: "Member Out-of-Pocket (HK$)", data: [memberOOP], backgroundColor: "#f59e0b" }
+                    ]
+                },
+                options: { responsive: true, scales: { x: { stacked: true }, y: { stacked: true } } }
+            });
+        }
+
+        function updateDistributionChart(memberInsurerPaid) {
+            const bandSize = 10000;
+            const bandCount = 10;
+            const labels = Array.from({ length: bandCount }, (_, index) =>
+                `HK$${(index * bandSize / 1000).toLocaleString()}k–${((index + 1) * bandSize / 1000).toLocaleString()}k`
+            );
+            labels.push("> HK$100k");
+            const counts = Array(labels.length).fill(0);
+
+            for (const amount of memberInsurerPaid) {
+                const band = Math.min(Math.floor(amount / bandSize), bandCount);
+                counts[band]++;
+            }
+
+            const ctx = document.getElementById("distributionChart").getContext("2d");
+            if (distributionChart) distributionChart.destroy();
+            distributionChart = new Chart(ctx, {
+                type: "bar",
+                data: {
+                    labels,
+                    datasets: [{
+                        label: "Members",
+                        data: counts,
+                        backgroundColor: "#2563eb"
+                    }]
+                },
+                options: {
+                    responsive: true,
+                    scales: {
+                        x: { title: { display: true, text: "Annual insurer-paid amount per member (HK$)" } },
+                        y: {
+                            beginAtZero: true,
+                            title: { display: true, text: "Number of members" },
+                            ticks: { precision: 0 }
+                        }
+                    }
+                }
+            });
+        }
+
+        init();
+    </script>
+</body>
+
+</html>
